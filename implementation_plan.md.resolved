@@ -1,0 +1,359 @@
+# PantryPAL — Implementation Plan
+
+> **Updated: April 2026** — Aligned with Next.js 16.2.4, Supabase SSR (proxy.ts + getClaims), Tailwind CSS v4, Shadcn UI latest.
+
+## Tech Stack
+
+| Layer | Technology | Version | Purpose |
+|---|---|---|---|
+| **Framework** | Next.js (App Router) | **16.2.4** | Full-stack React with RSC, Server Actions, Proxy |
+| **Database & Auth** | Supabase (PostgreSQL) | Latest | Auth, DB, RLS, Realtime |
+| **Auth Package** | `@supabase/ssr` | Latest | Cookie-based SSR auth via **Proxy** |
+| **Styling** | Tailwind CSS v4 + Shadcn UI | **v4 (CSS-first)** | No `tailwind.config.ts`; uses `@tailwindcss/postcss` |
+| **AI** | Google Gemini API (`@google/genai`) | Latest | Recipe generation, nutrition estimation |
+| **Validation** | Zod | Latest | Schema validation for forms & API |
+| **Icons** | Lucide React | Latest | Icon library (ships with Shadcn) |
+
+---
+
+## Architecture Overview
+
+```mermaid
+graph TB
+    subgraph Client["Client (Browser)"]
+        Pages["Pages & Components"]
+        ShadcnUI["Shadcn UI Components"]
+    end
+
+    subgraph NextServer["Next.js 16 Server"]
+        Proxy["proxy.ts<br/>(Session Refresh + Route Guard)"]
+        ServerActions["Server Actions<br/>(Data Mutations)"]
+        APIRoutes["API Routes<br/>(Gemini Proxy)"]
+        ServerComponents["Server Components<br/>(Data Fetching)"]
+    end
+
+    subgraph Supabase["Supabase"]
+        Auth["Auth (Email + OTP)"]
+        DB["PostgreSQL + RLS"]
+    end
+
+    subgraph External["External"]
+        Gemini["Google Gemini API"]
+    end
+
+    Pages --> Proxy
+    Proxy --> ServerComponents
+    Pages --> ServerActions
+    ServerActions --> DB
+    ServerComponents --> DB
+    ServerActions --> Auth
+    APIRoutes --> Gemini
+    DB --> Auth
+```
+
+### Key Architectural Decisions
+
+1. **`proxy.ts` replaces `middleware.ts`** — Next.js 16 uses `proxy.ts` for session refresh. The proxy calls `supabase.auth.getClaims()` to validate JWT signatures against Supabase's published public keys.
+2. **`getClaims()` instead of `getUser()`** — Never trust `getSession()` on the server. Always use `getClaims()` which validates the JWT signature every time.
+3. **Publishable Key** — Supabase now uses `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` (format: `sb_publishable_xxx`) instead of the legacy `anon` key.
+4. **Tailwind CSS v4 is CSS-first** — No `tailwind.config.ts` file. Configuration happens in `globals.css` via `@theme` directive. Uses `@tailwindcss/postcss` plugin with `postcss.config.mjs`.
+5. **Server Actions for mutations** — All DB writes go through Server Actions with Zod validation.
+6. **RLS as defense-in-depth** — Every table has Row Level Security policies.
+
+---
+
+## Database Schema
+
+> [!IMPORTANT]
+> All tables use UUIDs as primary keys and have `created_at` / `updated_at` timestamps. RLS is enabled on **every** table.
+
+```mermaid
+erDiagram
+    AUTH_USERS ||--o| PROFILES : "1:1"
+    PROFILES ||--o{ INGREDIENTS : "1:N"
+    PROFILES ||--o| COOKING_PREFERENCES : "1:1"
+    PROFILES ||--o{ RECIPES : "1:N"
+    RECIPES ||--o{ RECIPE_INGREDIENTS : "1:N"
+    RECIPES ||--o{ RECIPE_STEPS : "1:N"
+    PROFILES ||--o{ COOKING_SESSIONS : "1:N"
+    RECIPES ||--o{ COOKING_SESSIONS : "1:N"
+    PROFILES ||--o{ NOTIFICATIONS : "1:N"
+
+    AUTH_USERS {
+        uuid id PK
+        string email
+    }
+    PROFILES {
+        uuid id PK
+        uuid user_id FK
+        string full_name
+        string email
+        string avatar_url
+        timestamp created_at
+        timestamp updated_at
+    }
+    INGREDIENTS {
+        uuid id PK
+        uuid user_id FK
+        string name
+        float quantity
+        string unit
+        timestamp created_at
+        timestamp updated_at
+    }
+    COOKING_PREFERENCES {
+        uuid id PK
+        uuid user_id FK
+        text_arr preferred_cuisines
+        string meal_type
+        text_arr special_diets
+        int number_of_servings
+        timestamp updated_at
+    }
+    RECIPES {
+        uuid id PK
+        uuid user_id FK
+        string title
+        text short_description
+        string category
+        int cook_time_minutes
+        int servings
+        float calories_per_serving
+        float protein_per_serving
+        float carbs_per_serving
+        float fat_per_serving
+        jsonb gemini_raw_response
+        timestamp created_at
+    }
+    RECIPE_INGREDIENTS {
+        uuid id PK
+        uuid recipe_id FK
+        string name
+        float quantity
+        string unit
+        bool is_from_pantry
+    }
+    RECIPE_STEPS {
+        uuid id PK
+        uuid recipe_id FK
+        int step_number
+        text instruction
+        string ingredients_used
+        int time_minutes
+    }
+    COOKING_SESSIONS {
+        uuid id PK
+        uuid user_id FK
+        uuid recipe_id FK
+        string status
+        int current_step
+        timestamp started_at
+        timestamp completed_at
+    }
+    NOTIFICATIONS {
+        uuid id PK
+        uuid user_id FK
+        string type
+        string title
+        text message
+        bool is_read
+        timestamp created_at
+    }
+```
+
+### Table Details
+
+| Table | Key Points |
+|---|---|
+| **profiles** | Auto-created via DB trigger on `auth.users` insert. RLS: own profile only. |
+| **ingredients** | User's pantry items. Unit enum: `kg, gram, liter, milliliter, pieces, cups, tablespoon, teaspoon`. |
+| **cooking_preferences** | One row per user (upsert). `meal_type`: `vegetarian / non-vegetarian / any`. |
+| **recipes** | Gemini-generated. Stores nutrition per serving. `gemini_raw_response` for debug. |
+| **recipe_ingredients** | Per-recipe ingredients. `is_from_pantry` tracks source. |
+| **recipe_steps** | Ordered steps with instruction, ingredients used, time. |
+| **cooking_sessions** | Status: `in_progress / completed / abandoned`. Tracks current step. |
+| **notifications** | Type: `info / warning / success / system`. |
+
+---
+
+## Authentication Flow (Updated for Supabase Latest)
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant App as Next.js 16 App
+    participant SB as Supabase Auth
+
+    Note over U,SB: SIGN UP FLOW
+    U->>App: Fill name, email, password, confirm password
+    App->>App: Validate (Zod) + check password match
+    App->>SB: signUp({ email, password, data: { full_name } })
+    SB->>U: Send OTP email (6-digit code)
+    U->>App: Enter OTP code
+    App->>SB: verifyOtp({ email, token, type: 'email' })
+    SB-->>App: Session established (cookies set)
+    App->>App: DB Trigger creates profile row
+    App-->>U: Redirect to /dashboard
+
+    Note over U,SB: LOGIN FLOW
+    U->>App: Enter email + password
+    App->>SB: signInWithPassword({ email, password })
+    SB-->>App: Session established (cookies set)
+    App-->>U: Redirect to /dashboard
+
+    Note over U,SB: SESSION REFRESH (proxy.ts)
+    App->>SB: proxy calls getClaims()
+    SB-->>App: Validated claims (JWT signature verified)
+    App->>App: Set refreshed cookie on request + response
+```
+
+### Critical Changes from Latest Docs
+
+- **`proxy.ts`** replaces `middleware.ts` for session management in Next.js 16.
+- **`getClaims()`** validates JWT signature against Supabase's published public keys every time. Never use `getSession()` on the server.
+- **Publishable Key**: Use `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` (format `sb_publishable_xxx`).
+
+---
+
+## Project File Structure
+
+```
+pantrypal-prod/
+├── .env.local                          # Supabase + Gemini keys
+├── postcss.config.mjs                  # @tailwindcss/postcss plugin
+├── next.config.ts
+├── package.json
+├── tsconfig.json
+├── proxy.ts                            # ⚡ NEW: Replaces middleware.ts
+├── src/
+│   ├── app/
+│   │   ├── globals.css                 # @import "tailwindcss" + @theme
+│   │   ├── layout.tsx                  # Root layout (fonts, metadata)
+│   │   ├── page.tsx                    # Homepage (login/register)
+│   │   ├── (auth)/
+│   │   │   ├── verify-otp/page.tsx
+│   │   │   └── auth/confirm/route.ts
+│   │   ├── (dashboard)/
+│   │   │   ├── layout.tsx              # Dashboard layout with sidebar
+│   │   │   ├── dashboard/page.tsx
+│   │   │   ├── ingredients/page.tsx
+│   │   │   ├── cooking-preferences/page.tsx
+│   │   │   ├── recipes/page.tsx
+│   │   │   ├── recipe/[id]/page.tsx
+│   │   │   ├── cooking/[id]/page.tsx
+│   │   │   ├── notifications/page.tsx
+│   │   │   └── profile/page.tsx
+│   │   └── api/gemini/route.ts
+│   ├── components/
+│   │   ├── ui/                         # Shadcn components
+│   │   ├── auth/                       # Login, Register, OTP forms
+│   │   ├── dashboard/                  # Sidebar, Header
+│   │   ├── ingredients/                # Add form, Table, Qty controls
+│   │   ├── preferences/               # Cooking preferences form
+│   │   ├── recipes/                    # Cards, Detail, Modal, Nutrition
+│   │   └── cooking/                    # Step card, Progress bar
+│   ├── lib/
+│   │   ├── supabase/
+│   │   │   ├── client.ts              # createBrowserClient
+│   │   │   ├── server.ts              # createServerClient
+│   │   │   └── proxy.ts              # updateSession helper
+│   │   ├── gemini.ts
+│   │   ├── validations.ts
+│   │   └── utils.ts
+│   ├── actions/                        # Server Actions
+│   │   ├── auth.ts
+│   │   ├── ingredients.ts
+│   │   ├── preferences.ts
+│   │   ├── recipes.ts
+│   │   ├── cooking.ts
+│   │   ├── profile.ts
+│   │   └── notifications.ts
+│   └── types/index.ts
+└── public/images/hero-bg.jpg
+```
+
+---
+
+## Page Specifications
+
+### Homepage (`/`) — Login & Register
+- Full-screen background image with glassmorphism card
+- Tab toggle: **Login** | **Sign Up**
+- Login: email + password → `signInWithPassword()`
+- Sign Up: name + email + password + confirm → `signUp()` → redirect to OTP page
+- OTP Page (`/verify-otp`): 6-digit input → `verifyOtp()` → redirect to dashboard
+
+### Dashboard Layout — Sidebar Navigation
+| Icon | Label | Route |
+|---|---|---|
+| 🏠 | Dashboard | `/dashboard` |
+| 🥕 | My Ingredients | `/ingredients` |
+| 🍳 | Cooking Preferences | `/cooking-preferences` |
+| 🔔 | Notifications | `/notifications` |
+| 👤 | Profile | `/profile` |
+| 🚪 | Logout | (action) |
+
+### My Ingredients (`/ingredients`)
+- Add form: name + quantity + unit dropdown
+- Table: name, quantity, unit, actions (+/−/edit/delete)
+- Server Actions for all CRUD operations
+
+### Cooking Preferences (`/cooking-preferences`)
+- Cuisine dropdown, Meal type radio, Diet dropdown, Servings number input
+- "Continue to Recipes" button → generates recipes via Gemini
+
+### Recipe Cards (`/recipes`)
+- Category filter tabs (All, Main Course, Drink, etc.)
+- Responsive card grid with title, description, category badge, cook time
+- "View Recipe" button per card
+
+### Recipe Detail (`/recipe/[id]`)
+- Name, description, cook time, servings
+- Nutrition per serving (calories, protein, carbs, fat)
+- Ingredients list + "Change Ingredients" modal
+- "Start Cooking" button
+
+### Cooking Mode (`/cooking/[id]`)
+- Progress bar + step-by-step cards
+- Each step: instruction, ingredients used, estimated time
+- "Next Step" / "Previous Step" buttons
+- "Finish Cooking" → deducts ingredients from pantry via Server Action
+
+### Profile (`/profile`) & Notifications (`/notifications`)
+- Profile: view/edit name, avatar; read-only email
+- Notifications: list with mark-as-read, badge count in sidebar
+
+---
+
+## Gemini API Integration
+
+- **Proxy route**: `/api/gemini/route.ts` keeps API key server-side
+- **Model**: `gemini-2.0-flash` (fast, good structured output)
+- **SDK**: `@google/genai` — `new GoogleGenAI({ apiKey })`
+- **Output**: Structured JSON with recipes, ingredients, steps, nutrition
+- **Validation**: Zod schema validates Gemini response before DB insert
+
+---
+
+## Open Questions
+
+> [!NOTE]
+> 1. **Admin Panel**: Include a `role` field (`user`/`admin`) in `profiles` now?
+> 2. **Ingredient Deduction**: If pantry has less than recipe needs — deduct what's available, block, or warn?
+> 3. **Recipe History**: Save completed recipes permanently or regenerate each time?
+> 4. **Background Image**: Generate a custom hero image or use your own?
+
+---
+
+## Development Phases
+
+| Phase | Description |
+|---|---|
+| **1** | Project scaffolding (Next.js 16 + Tailwind v4 + Shadcn + Supabase clients) |
+| **2** | Database schema (SQL migrations + RLS + triggers) |
+| **3** | Auth (Sign Up + OTP + Login + proxy.ts) |
+| **4** | Dashboard layout (Sidebar + Header + Protected routes) |
+| **5** | Ingredients page (CRUD + Table + Quantity controls) |
+| **6** | Cooking Preferences + Gemini Integration + Recipe Generation |
+| **7** | Recipe Detail + Change Ingredients + Cooking Flow + Deduction |
+| **8** | Profile + Notifications + Polish + Responsive |

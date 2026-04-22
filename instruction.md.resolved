@@ -1,0 +1,408 @@
+# PantryPAL — Setup & Configuration Instructions
+
+> **Updated: April 2026** — Next.js 16.2.4, Supabase (publishable key + proxy.ts), Tailwind CSS v4, Shadcn UI latest.
+
+## Prerequisites
+
+| Tool | Version | Purpose |
+|---|---|---|
+| Node.js | **20+** (22 recommended) | Runtime |
+| npm | 10+ | Package manager |
+| Git | Latest | Version control |
+| VS Code | Latest | Recommended IDE |
+| Supabase Account | Free tier | Database + Auth |
+| Google AI Studio Account | Free | Gemini API key |
+
+---
+
+## Step 1: Create Supabase Project
+
+1. Go to [supabase.com](https://supabase.com) and sign in.
+2. Click **"New Project"** → Fill in name: `pantrypal`, set region, generate DB password.
+3. Go to **Settings → API Keys**:
+   - Copy `Project URL` → `NEXT_PUBLIC_SUPABASE_URL`
+   - Click **Create new API Keys** if needed, copy **Publishable key** → `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`
+
+> [!WARNING]
+> **Breaking Change**: Supabase now uses **publishable keys** (format: `sb_publishable_xxx`) instead of the legacy `anon` key. The old keys will be deprecated. Get the new key from Settings → API Keys → Publishable key section.
+
+---
+
+## Step 2: Configure Supabase Authentication
+
+### Enable Email Provider
+1. Go to **Authentication → Providers** → Ensure **Email** is enabled.
+2. Under Email settings:
+   - ✅ Enable "Confirm email"
+   - ✅ Enable "Secure email change"
+   - Set **OTP Expiry** to `300` seconds (5 minutes)
+
+### Customize Email Template for OTP
+1. Go to **Authentication → Email Templates** → Select **"Confirm signup"**.
+2. Replace with:
+
+```html
+<h2>Welcome to PantryPAL! 🍳</h2>
+<p>Your verification code is:</p>
+<h1 style="font-size: 32px; letter-spacing: 8px; text-align: center; background: #f4f4f5; padding: 16px; border-radius: 8px;">{{ .Token }}</h1>
+<p>This code expires in 5 minutes.</p>
+```
+
+### Add Redirect URLs
+Go to **Authentication → URL Configuration** and add:
+- `http://localhost:3000`
+- `http://localhost:3000/auth/confirm`
+
+---
+
+## Step 3: Create Database Schema
+
+Run these SQL scripts in **Supabase Dashboard → SQL Editor**, in order:
+
+### 3.1 — Profiles Table + Auto-Create Trigger
+
+```sql
+CREATE TABLE public.profiles (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE NOT NULL UNIQUE,
+  full_name TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  avatar_url TEXT,
+  created_at TIMESTAMPTZ DEFAULT now() NOT NULL,
+  updated_at TIMESTAMPTZ DEFAULT now() NOT NULL
+);
+ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Users can view own profile" ON public.profiles FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "Users can update own profile" ON public.profiles FOR UPDATE USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+CREATE OR REPLACE FUNCTION public.handle_new_user() RETURNS TRIGGER AS $$
+BEGIN
+  INSERT INTO public.profiles (user_id, full_name, email)
+  VALUES (NEW.id, COALESCE(NEW.raw_user_meta_data->>'full_name', ''), NEW.email);
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+
+CREATE TRIGGER on_auth_user_created AFTER INSERT ON auth.users
+  FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
+
+CREATE OR REPLACE FUNCTION public.update_updated_at() RETURNS TRIGGER AS $$
+BEGIN NEW.updated_at = now(); RETURN NEW; END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER profiles_updated_at BEFORE UPDATE ON public.profiles
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at();
+```
+
+### 3.2 — Ingredients Table
+
+```sql
+CREATE TABLE public.ingredients (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE NOT NULL,
+  name TEXT NOT NULL, quantity DECIMAL(10,2) NOT NULL DEFAULT 0,
+  unit TEXT NOT NULL DEFAULT 'pieces',
+  created_at TIMESTAMPTZ DEFAULT now() NOT NULL,
+  updated_at TIMESTAMPTZ DEFAULT now() NOT NULL
+);
+CREATE INDEX idx_ingredients_user_id ON public.ingredients(user_id);
+ALTER TABLE public.ingredients ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Users can view own ingredients" ON public.ingredients FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "Users can insert own ingredients" ON public.ingredients FOR INSERT WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users can update own ingredients" ON public.ingredients FOR UPDATE USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users can delete own ingredients" ON public.ingredients FOR DELETE USING (auth.uid() = user_id);
+
+CREATE TRIGGER ingredients_updated_at BEFORE UPDATE ON public.ingredients
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at();
+```
+
+### 3.3 — Cooking Preferences Table
+
+```sql
+CREATE TABLE public.cooking_preferences (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE NOT NULL UNIQUE,
+  preferred_cuisines TEXT[] DEFAULT '{}', meal_type TEXT NOT NULL DEFAULT 'any',
+  special_diets TEXT[] DEFAULT '{}', number_of_servings INT NOT NULL DEFAULT 2,
+  updated_at TIMESTAMPTZ DEFAULT now() NOT NULL
+);
+CREATE INDEX idx_cooking_preferences_user_id ON public.cooking_preferences(user_id);
+ALTER TABLE public.cooking_preferences ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY "Users can view own preferences" ON public.cooking_preferences FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "Users can insert own preferences" ON public.cooking_preferences FOR INSERT WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users can update own preferences" ON public.cooking_preferences FOR UPDATE USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+CREATE TRIGGER cooking_preferences_updated_at BEFORE UPDATE ON public.cooking_preferences
+  FOR EACH ROW EXECUTE FUNCTION public.update_updated_at();
+```
+
+### 3.4 — Recipes, Recipe Ingredients, Recipe Steps Tables
+
+```sql
+CREATE TABLE public.recipes (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE NOT NULL,
+  title TEXT NOT NULL, short_description TEXT, category TEXT NOT NULL DEFAULT 'Main Course',
+  cook_time_minutes INT DEFAULT 0, servings INT DEFAULT 1,
+  calories_per_serving DECIMAL(10,2) DEFAULT 0, protein_per_serving DECIMAL(10,2) DEFAULT 0,
+  carbs_per_serving DECIMAL(10,2) DEFAULT 0, fat_per_serving DECIMAL(10,2) DEFAULT 0,
+  gemini_raw_response JSONB, created_at TIMESTAMPTZ DEFAULT now() NOT NULL
+);
+CREATE INDEX idx_recipes_user_id ON public.recipes(user_id);
+ALTER TABLE public.recipes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "Users can view own recipes" ON public.recipes FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "Users can insert own recipes" ON public.recipes FOR INSERT WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users can update own recipes" ON public.recipes FOR UPDATE USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users can delete own recipes" ON public.recipes FOR DELETE USING (auth.uid() = user_id);
+
+CREATE TABLE public.recipe_ingredients (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  recipe_id UUID REFERENCES public.recipes(id) ON DELETE CASCADE NOT NULL,
+  name TEXT NOT NULL, quantity DECIMAL(10,2) NOT NULL DEFAULT 0,
+  unit TEXT NOT NULL DEFAULT 'pieces', is_from_pantry BOOLEAN DEFAULT true
+);
+CREATE INDEX idx_recipe_ingredients_recipe_id ON public.recipe_ingredients(recipe_id);
+ALTER TABLE public.recipe_ingredients ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "Users can view own recipe ingredients" ON public.recipe_ingredients FOR SELECT
+  USING (EXISTS (SELECT 1 FROM public.recipes WHERE recipes.id = recipe_ingredients.recipe_id AND recipes.user_id = auth.uid()));
+CREATE POLICY "Users can insert own recipe ingredients" ON public.recipe_ingredients FOR INSERT
+  WITH CHECK (EXISTS (SELECT 1 FROM public.recipes WHERE recipes.id = recipe_ingredients.recipe_id AND recipes.user_id = auth.uid()));
+CREATE POLICY "Users can update own recipe ingredients" ON public.recipe_ingredients FOR UPDATE
+  USING (EXISTS (SELECT 1 FROM public.recipes WHERE recipes.id = recipe_ingredients.recipe_id AND recipes.user_id = auth.uid()));
+CREATE POLICY "Users can delete own recipe ingredients" ON public.recipe_ingredients FOR DELETE
+  USING (EXISTS (SELECT 1 FROM public.recipes WHERE recipes.id = recipe_ingredients.recipe_id AND recipes.user_id = auth.uid()));
+
+CREATE TABLE public.recipe_steps (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  recipe_id UUID REFERENCES public.recipes(id) ON DELETE CASCADE NOT NULL,
+  step_number INT NOT NULL, instruction TEXT NOT NULL,
+  ingredients_used TEXT, time_minutes INT DEFAULT 0
+);
+CREATE INDEX idx_recipe_steps_recipe_id ON public.recipe_steps(recipe_id);
+ALTER TABLE public.recipe_steps ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "Users can view own recipe steps" ON public.recipe_steps FOR SELECT
+  USING (EXISTS (SELECT 1 FROM public.recipes WHERE recipes.id = recipe_steps.recipe_id AND recipes.user_id = auth.uid()));
+CREATE POLICY "Users can insert own recipe steps" ON public.recipe_steps FOR INSERT
+  WITH CHECK (EXISTS (SELECT 1 FROM public.recipes WHERE recipes.id = recipe_steps.recipe_id AND recipes.user_id = auth.uid()));
+```
+
+### 3.5 — Cooking Sessions & Notifications Tables
+
+```sql
+CREATE TABLE public.cooking_sessions (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE NOT NULL,
+  recipe_id UUID REFERENCES public.recipes(id) ON DELETE CASCADE NOT NULL,
+  status TEXT NOT NULL DEFAULT 'in_progress', current_step INT NOT NULL DEFAULT 1,
+  started_at TIMESTAMPTZ DEFAULT now() NOT NULL, completed_at TIMESTAMPTZ
+);
+CREATE INDEX idx_cooking_sessions_user_id ON public.cooking_sessions(user_id);
+ALTER TABLE public.cooking_sessions ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "Users can view own sessions" ON public.cooking_sessions FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "Users can insert own sessions" ON public.cooking_sessions FOR INSERT WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users can update own sessions" ON public.cooking_sessions FOR UPDATE USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+
+CREATE TABLE public.notifications (
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE NOT NULL,
+  type TEXT NOT NULL DEFAULT 'info', title TEXT NOT NULL,
+  message TEXT, is_read BOOLEAN DEFAULT false,
+  created_at TIMESTAMPTZ DEFAULT now() NOT NULL
+);
+CREATE INDEX idx_notifications_user_id ON public.notifications(user_id);
+ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "Users can view own notifications" ON public.notifications FOR SELECT USING (auth.uid() = user_id);
+CREATE POLICY "Users can insert own notifications" ON public.notifications FOR INSERT WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users can update own notifications" ON public.notifications FOR UPDATE USING (auth.uid() = user_id) WITH CHECK (auth.uid() = user_id);
+CREATE POLICY "Users can delete own notifications" ON public.notifications FOR DELETE USING (auth.uid() = user_id);
+```
+
+---
+
+## Step 4: Get Gemini API Key
+
+1. Go to [Google AI Studio](https://aistudio.google.com/) → Sign in.
+2. Click **"Get API Key"** → **"Create API Key"** → Copy it.
+
+---
+
+## Step 5: Environment Variables
+
+Create `.env.local` in the project root:
+
+```env
+# Supabase (use PUBLISHABLE key, not legacy anon key)
+NEXT_PUBLIC_SUPABASE_URL=https://your-project-id.supabase.co
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sb_publishable_your_key_here
+
+# Gemini AI
+GEMINI_API_KEY=your-gemini-api-key-here
+```
+
+> [!CAUTION]
+> Never commit `.env.local` to version control.
+
+---
+
+## Step 6: Initialize Project
+
+```bash
+# Navigate to workspace
+cd "d:\Code Projects\Choto Rafir Project\PantryPal-prod"
+
+# Create Next.js 16 app with TypeScript, Tailwind, ESLint, App Router, src dir
+npx -y create-next-app@latest ./ --typescript --tailwind --eslint --app --src-dir
+
+# Initialize Shadcn UI (auto-detects Tailwind v4)
+npx shadcn@latest init
+
+# Install Supabase packages
+npm install @supabase/supabase-js @supabase/ssr
+
+# Install Gemini SDK
+npm install @google/genai
+
+# Install validation
+npm install zod
+
+# Add Shadcn components needed for PantryPAL
+npx shadcn@latest add button input label card select tabs dialog table badge separator dropdown-menu avatar sonner radio-group sheet sidebar input-otp field spinner
+```
+
+### Verify Tailwind v4 Setup
+
+After `create-next-app`, verify these files exist:
+
+**`postcss.config.mjs`** (should contain):
+```js
+const config = {
+  plugins: {
+    "@tailwindcss/postcss": {},
+  },
+};
+export default config;
+```
+
+**`src/app/globals.css`** (should start with):
+```css
+@import "tailwindcss";
+```
+
+> [!IMPORTANT]
+> Tailwind CSS v4 is **CSS-first** — there is no `tailwind.config.ts` file. All theme customization happens via `@theme` directive in `globals.css`.
+
+---
+
+## Step 7: Set Up Supabase Clients (Latest Pattern)
+
+### Browser Client — `src/lib/supabase/client.ts`
+```typescript
+import { createBrowserClient } from '@supabase/ssr'
+
+export function createClient() {
+  return createBrowserClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!
+  )
+}
+```
+
+### Server Client — `src/lib/supabase/server.ts`
+```typescript
+import { createServerClient } from '@supabase/ssr'
+import { cookies } from 'next/headers'
+
+export async function createClient() {
+  const cookieStore = await cookies()
+  return createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
+    {
+      cookies: {
+        getAll() { return cookieStore.getAll() },
+        setAll(cookiesToSet) {
+          try {
+            cookiesToSet.forEach(({ name, value, options }) =>
+              cookieStore.set(name, value, options)
+            )
+          } catch { /* Called from Server Component — ignore */ }
+        },
+      },
+    }
+  )
+}
+```
+
+### Proxy Helper — `src/lib/supabase/proxy.ts`
+```typescript
+import { createServerClient } from '@supabase/ssr'
+import { type NextRequest, NextResponse } from 'next/server'
+
+export async function updateSession(request: NextRequest) {
+  let supabaseResponse = NextResponse.next({ request })
+  const supabase = createServerClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY!,
+    {
+      cookies: {
+        getAll() { return request.cookies.getAll() },
+        setAll(cookiesToSet) {
+          cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value))
+          supabaseResponse = NextResponse.next({ request })
+          cookiesToSet.forEach(({ name, value, options }) =>
+            supabaseResponse.cookies.set(name, value, options)
+          )
+        },
+      },
+    }
+  )
+  // Refresh session by validating JWT signature
+  await supabase.auth.getClaims()
+  return supabaseResponse
+}
+```
+
+### Proxy File — `proxy.ts` (project root)
+
+> [!WARNING]
+> **Next.js 16 uses `proxy.ts` instead of `middleware.ts`** for this pattern.
+
+```typescript
+import { type NextRequest } from 'next/server'
+import { updateSession } from '@/lib/supabase/proxy'
+
+export async function proxy(request: NextRequest) {
+  return await updateSession(request)
+}
+
+export const config = {
+  matcher: [
+    '/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)',
+  ],
+}
+```
+
+---
+
+## Step 8: Development Workflow
+
+```bash
+npm run dev
+# App available at http://localhost:3000
+```
+
+### Build Order
+1. Supabase clients (`lib/supabase/`)
+2. Proxy (`proxy.ts`)
+3. Auth pages (Homepage login/register, OTP)
+4. Dashboard layout with sidebar
+5. Ingredients page
+6. Cooking preferences page
+7. Gemini integration + recipe generation
+8. Recipe detail page
+9. Cooking flow page
+10. Profile + notifications
+11. Polish + responsive + testing

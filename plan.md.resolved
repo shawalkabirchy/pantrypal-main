@@ -1,0 +1,238 @@
+# PantryPAL — Project Plan
+
+> **Updated: April 2026** — Next.js 16.2.4, Supabase (proxy.ts + getClaims + publishable key), Tailwind CSS v4, Shadcn UI latest.
+
+## 🎯 Product Vision
+
+**PantryPAL** is an AI-powered kitchen assistant that transforms how people cook at home. By tracking what's in your pantry and understanding your preferences, PantryPAL uses Google Gemini to generate personalized recipes, provides step-by-step cooking guidance, and automatically manages your ingredient inventory.
+
+**Tagline**: *"Your AI Kitchen Companion — From Pantry to Plate"*
+
+---
+
+## 📋 Feature Breakdown
+
+### Core Features (MVP)
+
+| # | Feature | Priority | Description |
+|---|---------|----------|-------------|
+| F1 | **User Authentication** | P0 | Email/password sign up with OTP verification, login, logout |
+| F2 | **Ingredient Management** | P0 | Add, edit, delete pantry items with quantity and unit tracking |
+| F3 | **Cooking Preferences** | P0 | Set cuisine style, meal type, dietary restrictions, serving count |
+| F4 | **AI Recipe Generation** | P0 | Generate recipes from pantry ingredients + preferences via Gemini |
+| F5 | **Recipe Browsing** | P0 | Browse generated recipes as categorized cards |
+| F6 | **Recipe Detail View** | P0 | View full recipe with nutrition, ingredients, and edit capability |
+| F7 | **Step-by-Step Cooking** | P0 | Guided cooking flow with step progression |
+| F8 | **Auto Ingredient Deduction** | P0 | Automatically reduce pantry quantities after cooking |
+| F9 | **User Profile** | P1 | View and edit personal details |
+| F10 | **Notifications** | P1 | System notifications for events and alerts |
+
+### Future Features (Post-MVP)
+
+| # | Feature | Priority |
+|---|---------|----------|
+| F11 | Admin Dashboard | P2 |
+| F12 | Recipe History | P2 |
+| F13 | Meal Planning | P3 |
+| F14 | Shopping List Generation | P3 |
+| F15 | Social Sharing | P3 |
+| F16 | Recipe Ratings | P3 |
+| F17 | PWA Support | P3 |
+
+---
+
+## 🗺️ User Journey Map
+
+```mermaid
+graph LR
+    A["🏠 Homepage"] -->|Sign Up| B["📝 Registration"]
+    B -->|OTP Sent| C["🔢 OTP Verification"]
+    C -->|Verified| D["📊 Dashboard"]
+    A -->|Login| D
+
+    D -->|Sidebar| E["🥕 My Ingredients"]
+    D -->|Sidebar| F["🍳 Cooking Preferences"]
+    D -->|Sidebar| G["🔔 Notifications"]
+    D -->|Sidebar| H["👤 Profile"]
+
+    E -->|Add/Edit Items| E
+    F -->|Set Preferences| F
+    F -->|Continue to Recipes| I["📖 Recipe Cards"]
+    I -->|View Recipe| J["📋 Recipe Detail"]
+    J -->|Change Ingredients| K["✏️ Edit Ingredients Modal"]
+    K -->|Save & Regenerate| J
+    J -->|Start Cooking| L["👨‍🍳 Cooking Mode"]
+    L -->|Next Step| L
+    L -->|Finish Cooking| M["🎉 Cooking Complete"]
+    M -->|Ingredients Deducted| E
+```
+
+---
+
+## 🔄 Data Flow
+
+### Recipe Generation Flow
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant CP as Cooking Preferences Page
+    participant SA as Server Action
+    participant DB as Supabase DB
+    participant API as /api/gemini
+    participant G as Google Gemini
+
+    U->>CP: Set preferences + Click "Continue to Recipes"
+    CP->>SA: savePreferences(data)
+    SA->>DB: UPSERT cooking_preferences
+    SA->>DB: SELECT ingredients WHERE user_id = current
+    DB-->>SA: User's ingredients list
+    SA->>API: POST { ingredients, preferences }
+    API->>G: generateContent(prompt)
+    G-->>API: JSON { recipes[] }
+    API-->>SA: Parsed recipes
+    SA->>DB: INSERT recipes + recipe_ingredients + recipe_steps
+    SA-->>CP: redirect to /recipes
+```
+
+### Cooking Completion Flow
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant CK as Cooking Page
+    participant SA as Server Action
+    participant DB as Supabase DB
+
+    U->>CK: Click "Finish Cooking"
+    CK->>SA: finishCooking(session_id)
+    SA->>DB: SELECT recipe_ingredients WHERE recipe_id
+    loop For each recipe ingredient
+        SA->>DB: UPDATE ingredients SET quantity = MAX(0, quantity - used)
+    end
+    SA->>DB: UPDATE cooking_sessions SET status = 'completed'
+    SA->>DB: INSERT notification
+    SA-->>CK: Show completion screen
+```
+
+---
+
+## 🛠️ Tech Stack Rationale
+
+| Choice | Version | Why |
+|--------|---------|-----|
+| **Next.js (App Router)** | **16.2.4** | Latest stable. Server Components, Server Actions, `proxy.ts` for auth guards, Turbopack, view transitions |
+| **Supabase** | Latest | All-in-one BaaS: PostgreSQL, Auth with OTP, RLS, Realtime. New **publishable key** system. **`getClaims()`** for secure JWT validation |
+| **Tailwind CSS** | **v4 (CSS-first)** | No config file needed. Uses `@tailwindcss/postcss` + `postcss.config.mjs`. Theme via `@theme` directive in CSS |
+| **Shadcn UI** | Latest | Copies components into codebase for full ownership. Supports Tailwind v4 natively. New `data-slot` attributes. `shadcn/create` scaffolding |
+| **Google Gemini** | `gemini-2.0-flash` | Best for structured JSON output. `@google/genai` SDK. Generous free tier |
+| **Zod** | Latest | TypeScript-first validation for forms and Gemini response parsing |
+
+### What Changed from Previous Versions
+
+| Area | Old | New |
+|---|---|---|
+| **Next.js** | v15 | **v16.2.4** — `proxy.ts` replaces `middleware.ts` for auth |
+| **Supabase key** | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | **`NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY`** (`sb_publishable_xxx`) |
+| **Supabase auth check** | `getUser()` / `getSession()` | **`getClaims()`** — validates JWT signature every time |
+| **Tailwind config** | `tailwind.config.ts` | **No config file** — CSS-first with `@import "tailwindcss"` |
+| **PostCSS** | Built-in | **`@tailwindcss/postcss`** plugin in `postcss.config.mjs` |
+
+---
+
+## 🎨 Design System
+
+### Color Palette
+
+| Token | Light Mode | Dark Mode | Usage |
+|-------|-----------|-----------|-------|
+| `--primary` | `#16a34a` (Green 600) | `#22c55e` (Green 500) | Buttons, links, accents |
+| `--primary-foreground` | `#ffffff` | `#052e16` | Text on primary |
+| `--background` | `#fafaf9` (Stone 50) | `#0c0a09` (Stone 950) | Page background |
+| `--card` | `#ffffff` | `#1c1917` (Stone 900) | Card surfaces |
+| `--accent` | `#f59e0b` (Amber 500) | `#f59e0b` | Nutrition, highlights |
+| `--destructive` | `#ef4444` (Red 500) | `#ef4444` | Delete, errors |
+
+### Typography
+- **Heading Font**: `Outfit` (Google Fonts) — modern, geometric
+- **Body Font**: `Inter` (Google Fonts) — excellent readability
+- **Monospace**: `JetBrains Mono` — for OTP codes, numbers
+
+### Design Principles
+1. **Warm & Inviting** — Kitchen/food vibes with warm tones and soft shadows
+2. **Clean Data Display** — Tables and cards with generous whitespace
+3. **Progressive Disclosure** — Show only what's needed; details on demand
+4. **Micro-Animations** — Subtle transitions on hover, page changes, loading states
+5. **Mobile-First** — Sidebar becomes bottom nav; tables become card lists
+
+---
+
+## ⚠️ Risk Analysis
+
+| Risk | Impact | Mitigation |
+|------|--------|------------|
+| Gemini API rate limits | Recipe generation fails | Retry logic, cache recipes, use `gemini-2.0-flash` |
+| Gemini returns invalid JSON | Parsing errors | Zod validation, retry with stricter prompt |
+| OTP emails go to spam | Users can't verify | Custom SMTP (SendGrid/Resend), guide to check spam |
+| Ingredient unit mismatch | Deduction errors | Normalize units before deduction; conversion logic |
+| Large ingredient lists | Gemini prompt too long | Limit to 50 most recent ingredients |
+| Concurrent cooking sessions | Double deduction | Database transactions; check session status |
+
+---
+
+## 📅 Development Timeline
+
+```mermaid
+gantt
+    title PantryPAL Development Phases
+    dateFormat YYYY-MM-DD
+
+    section Foundation
+    Project Setup & Config           :a1, 2026-04-22, 1d
+    Database Schema & RLS            :a2, after a1, 1d
+
+    section Authentication
+    Sign Up + OTP Flow               :b1, after a2, 1d
+    Login + proxy.ts + Guards        :b2, after b1, 1d
+
+    section Dashboard
+    Layout + Sidebar + Routing       :c1, after b2, 1d
+
+    section Features
+    Ingredients CRUD + Table         :d1, after c1, 1d
+    Cooking Preferences Form         :d2, after d1, 1d
+    Gemini Integration               :d3, after d2, 1d
+    Recipe Cards + Detail Page       :d4, after d3, 1d
+    Change Ingredients Modal         :d5, after d4, 1d
+    Step-by-Step Cooking Flow        :d6, after d5, 1d
+    Ingredient Deduction             :d7, after d6, 1d
+
+    section Polish
+    Profile + Notifications          :e1, after d7, 1d
+    Responsive Design + Testing      :e2, after e1, 1d
+    Bug Fixes + Final Polish         :e3, after e2, 1d
+```
+
+---
+
+## ✅ Acceptance Criteria (MVP)
+
+- [ ] User can sign up with name, email, password and verify via OTP
+- [ ] User can log in and see the dashboard with sidebar navigation
+- [ ] `proxy.ts` refreshes sessions using `getClaims()` (not middleware)
+- [ ] User can add, edit, delete ingredients with quantity and unit
+- [ ] User can increment/decrement ingredient quantities from table
+- [ ] User can set cooking preferences (cuisine, meal type, diet, servings)
+- [ ] "Continue to Recipes" generates recipes via Gemini AI
+- [ ] Recipes display as categorized cards with title, description, and category
+- [ ] Recipe detail shows nutrition info, ingredients, and cook time
+- [ ] "Change Ingredients" modal allows editing recipe ingredients
+- [ ] "Start Cooking" launches step-by-step guided cooking mode
+- [ ] "Finish Cooking" deducts used ingredients from pantry
+- [ ] Profile page shows and allows editing user details
+- [ ] Notifications page shows system notifications
+- [ ] All data is scoped to the authenticated user (RLS enforced)
+- [ ] App is responsive on mobile, tablet, and desktop
+- [ ] Design is modern, polished, and visually stunning
+- [ ] Uses `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` (not legacy anon key)
+- [ ] Tailwind v4 CSS-first (no `tailwind.config.ts`)
